@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Header
@@ -28,7 +29,15 @@ class JsonRpcRequest(BaseModel):
 def create_app(gateway: LocalGateway) -> FastAPI:
     """Create the FastAPI app."""
 
-    app = FastAPI(title="Codex ChatGPT Bridge", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await gateway.startup()
+        try:
+            yield
+        finally:
+            await gateway.shutdown()
+
+    app = FastAPI(title="Codex ChatGPT Bridge", version="0.1.0", lifespan=lifespan)
 
     @app.get("/healthz")
     async def healthz() -> JsonObject:
@@ -144,7 +153,8 @@ def tool_definitions(
             "name": "bridge_status",
             "title": "Bridge status",
             "description": (
-                "Check whether the local bridge is alive and which capabilities are available."
+                "Check bridge health, security mode, visible tools, and current model policy, "
+                "capability, availability, routing-hint, provenance, and session semantics."
             ),
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
@@ -318,6 +328,65 @@ def visible_tool_names(enable_codex_tasks: bool, *, tool_profile: ToolProfile = 
 
 
 def _codex_tool_definitions() -> list[JsonObject]:
+    model_mode = {
+        "type": "string",
+        "enum": ["default", "auto", "manual"],
+        "default": "default",
+        "description": (
+            "Model-selection contract. default sends no model or reasoning override. manual "
+            "means the user selected an explicit model and requires model. auto means the "
+            "ChatGPT Planner already selected both model and reasoning_effort. The bridge "
+            "validates these values but never chooses, repairs, canonicalizes, or falls back."
+        ),
+    }
+    model = {
+        "type": ["string", "null"],
+        "minLength": 1,
+        "maxLength": 200,
+        "default": None,
+        "description": (
+            "Exact model id selected by the user (manual) or ChatGPT Planner (auto). Read "
+            "bridge_status first when current capability metadata is not already available."
+        ),
+    }
+    reasoning_effort = {
+        "type": ["string", "null"],
+        "minLength": 1,
+        "maxLength": 64,
+        "default": None,
+        "description": (
+            "Exact reasoning effort. Required for auto, optional for manual, and forbidden "
+            "for default. Supported values are model-specific in bridge_status."
+        ),
+    }
+    model_selection_output = {
+        "type": "object",
+        "description": (
+            "Requested values are the Planner request; effective values remain null unless "
+            "Codex runtime supplies reliable verification."
+        ),
+        "additionalProperties": True,
+    }
+    execution_mode = {
+        "type": "string",
+        "enum": ["wait", "background"],
+        "default": "wait",
+        "description": (
+            "Explicit caller choice. wait preserves the synchronous response. background "
+            "returns after the supervised process starts; query codex_session_status for the "
+            "terminal result. The bridge never chooses this from task complexity."
+        ),
+    }
+    idempotency_key = {
+        "type": ["string", "null"],
+        "minLength": 1,
+        "maxLength": 200,
+        "default": None,
+        "description": (
+            "Optional caller-generated key. Repeating the same key and request returns the "
+            "same bridge session and never starts a duplicate process."
+        ),
+    }
     codex_session_sandbox = {
         "type": "string",
         "enum": ["read_only", "workspace_write", "danger_full_access"],
@@ -392,7 +461,8 @@ def _codex_tool_definitions() -> list[JsonObject]:
                 "Use this only when the user explicitly asks ChatGPT to delegate one local "
                 "computer, file, shell, repo, GUI, or project task to local Codex. Provide "
                 "a concrete task, the requested permission level, affected local paths when "
-                "known, and the expected result so ChatGPT can review the scope in one call."
+                "known, and the expected result so ChatGPT can review the scope in one call. "
+                "ChatGPT owns model routing; the bridge only validates explicit requests."
             ),
             "inputSchema": {
                 "type": "object",
@@ -418,6 +488,11 @@ def _codex_tool_definitions() -> list[JsonObject]:
                         ),
                     },
                     "permission_level": delegate_permission_level,
+                    "model_mode": model_mode,
+                    "model": model,
+                    "reasoning_effort": reasoning_effort,
+                    "execution_mode": execution_mode,
+                    "idempotency_key": idempotency_key,
                     "target_paths": {
                         "type": "array",
                         "items": {
@@ -466,9 +541,12 @@ def _codex_tool_definitions() -> list[JsonObject]:
                         "exclusiveMinimum": 0,
                         "maximum": 1200,
                         "default": 600,
+                        "description": (
+                            "Maximum local Codex job runtime in seconds. It is not an HTTP or "
+                            "Tunnel response timeout."
+                        ),
                     },
                 },
-                "required": ["permission_level"],
                 "additionalProperties": False,
             },
             "outputSchema": {
@@ -481,7 +559,21 @@ def _codex_tool_definitions() -> list[JsonObject]:
                         "type": "string",
                         "enum": ["read_only", "workspace_write", "danger_full_access"],
                     },
-                    "returncode": {"type": "integer"},
+                    "execution_mode": execution_mode,
+                    "status": {
+                        "type": "string",
+                        "enum": [
+                            "starting",
+                            "running",
+                            "completed",
+                            "failed",
+                            "timed_out",
+                            "cancelled",
+                            "interrupted",
+                            "orphaned",
+                        ],
+                    },
+                    "returncode": {"type": ["integer", "null"]},
                     "final_message": {"type": "string"},
                     "stdout_tail": {"type": "string"},
                     "stderr_tail": {"type": "string"},
@@ -491,16 +583,20 @@ def _codex_tool_definitions() -> list[JsonObject]:
                         "type": "array",
                         "items": {"type": "string"},
                     },
+                    "model_selection": model_selection_output,
                 },
                 "required": [
                     "bridge_session_id",
                     "cwd",
                     "sandbox_mode",
+                    "execution_mode",
+                    "status",
                     "returncode",
                     "final_message",
                     "delegation_mode",
                     "permission_level",
                     "target_paths",
+                    "model_selection",
                 ],
                 "additionalProperties": True,
             },
@@ -515,7 +611,9 @@ def _codex_tool_definitions() -> list[JsonObject]:
             "title": "Start local Codex session",
             "description": (
                 "Start a persistent local Codex session. Use this as the main execution path "
-                "when ChatGPT needs local project changes, command execution, tests, or repo work."
+                "when ChatGPT needs local project changes, command execution, tests, or repo "
+                "work. Supports the same default/manual/auto model-selection contract as "
+                "codex_delegate."
             ),
             "inputSchema": {
                 "type": "object",
@@ -523,11 +621,17 @@ def _codex_tool_definitions() -> list[JsonObject]:
                     "prompt": {"type": "string", "minLength": 1, "maxLength": 20000},
                     "cwd": {"type": "string", "minLength": 1, "maxLength": 1000},
                     "sandbox_mode": codex_session_sandbox,
+                    "model_mode": model_mode,
+                    "model": model,
+                    "reasoning_effort": reasoning_effort,
+                    "execution_mode": execution_mode,
+                    "idempotency_key": idempotency_key,
                     "wait_timeout_s": {
                         "type": "number",
                         "exclusiveMinimum": 0,
                         "maximum": 1200,
                         "default": 600,
+                        "description": "Maximum local Codex job runtime, not an HTTP timeout.",
                     },
                 },
                 "required": ["prompt", "cwd"],
@@ -542,7 +646,11 @@ def _codex_tool_definitions() -> list[JsonObject]:
         {
             "name": "codex_session_continue",
             "title": "Continue local Codex session",
-            "description": "Send a follow-up prompt to a persisted local Codex session.",
+            "description": (
+                "Send a follow-up prompt to a persisted local Codex session. Model and "
+                "reasoning overrides are intentionally unsupported because effective resume "
+                "switch semantics are not reliably verified; start a new session to change them."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -553,11 +661,14 @@ def _codex_tool_definitions() -> list[JsonObject]:
                         "description": "Use latest, a bridge_session_id, or a Codex session id.",
                     },
                     "sandbox_mode": codex_session_sandbox,
+                    "execution_mode": execution_mode,
+                    "idempotency_key": idempotency_key,
                     "wait_timeout_s": {
                         "type": "number",
                         "exclusiveMinimum": 0,
                         "maximum": 1200,
                         "default": 600,
+                        "description": "Maximum local Codex job runtime, not an HTTP timeout.",
                     },
                 },
                 "required": ["prompt"],

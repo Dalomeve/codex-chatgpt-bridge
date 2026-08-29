@@ -169,7 +169,7 @@ def test_codex_delegate_schema_uses_structured_scope(tmp_path: Path) -> None:
     tools = response.json()["result"]["tools"]
     delegate_tool = next(tool for tool in tools if tool["name"] == "codex_delegate")
     schema = delegate_tool["inputSchema"]
-    assert schema["required"] == ["permission_level"]
+    assert "required" not in schema
     assert schema["properties"]["prompt"]["deprecated"] is True
     assert schema["properties"]["permission_level"]["enum"] == [
         "read_only",
@@ -182,6 +182,10 @@ def test_codex_delegate_schema_uses_structured_scope(tmp_path: Path) -> None:
     assert "target_paths" in schema["properties"]
     assert "expected_result" in schema["properties"]
     assert schema["properties"]["sandbox_mode"]["default"] is None
+    assert schema["properties"]["model_mode"]["enum"] == ["default", "auto", "manual"]
+    assert schema["properties"]["model_mode"]["default"] == "default"
+    assert "model" in schema["properties"]
+    assert "reasoning_effort" in schema["properties"]
     assert "outputSchema" in delegate_tool
     assert delegate_tool["annotations"] == {
         "readOnlyHint": False,
@@ -202,14 +206,17 @@ def test_tools_call_codex_delegate_accepts_legacy_prompt(
     )
     gateway = LocalGateway(config, session_store_path=tmp_path / "sessions.json")
     commands: list[list[str]] = []
+    prompts: list[str] = []
 
     async def fake_run_codex_command(
         command: list[str],
         output_path: Path,
         wait_timeout_s: float,
         cwd: Path,
+        prompt: str,
     ) -> tuple[int, str, str]:
         commands.append(command)
+        prompts.append(prompt)
         output_path.write_text("delegated", encoding="utf-8")
         return (
             0,
@@ -244,7 +251,8 @@ def test_tools_call_codex_delegate_accepts_legacy_prompt(
     structured = response.json()["result"]["structuredContent"]
     assert structured["final_message"] == "delegated"
     assert structured["sandbox_mode"] == "workspace_write"
-    assert "Task:\nlegacy prompt" in commands[0][-1]
+    assert commands[0][-1] == "-"
+    assert "Task:\nlegacy prompt" in prompts[0]
 
 
 def test_delegate_tool_profile_blocks_hidden_low_level_tools(tmp_path: Path) -> None:
