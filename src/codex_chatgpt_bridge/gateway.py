@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import os
 import shutil
 import tempfile
+from contextlib import suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
 from .codex_sessions import (
+    ACTIVE_SESSION_STATUSES,
     CodexSessionRecord,
     CodexSessionStore,
     default_session_store_path,
     extract_codex_session_id,
+    extract_thread_started_id,
+    read_turn_context_provenance,
 )
 from .config import (
     BridgeConfig,
@@ -24,10 +32,13 @@ from .config import (
     default_config_path,
     save_config,
 )
+from .process_tree import ProcessTreeOwner, process_identity_matches
 from .security import is_relative_to, is_sensitive_path, resolve_user_path
 
 SandboxMode = Literal["read_only", "workspace_write"]
 CodexSessionSandboxMode = Literal["read_only", "workspace_write", "danger_full_access"]
+ModelMode = Literal["default", "auto", "manual"]
+ExecutionMode = Literal["wait", "background"]
 DelegatePermissionLevel = Literal[
     "read_only",
     "local_file_write",
@@ -60,8 +71,24 @@ SANDBOX_RANK: dict[str, int] = {
 }
 
 
+@dataclass
+class _JobRuntime:
+    bridge_session_id: str
+    command: list[str]
+    output_path: Path
+    spawned: asyncio.Event = field(default_factory=asyncio.Event)
+    process: asyncio.subprocess.Process | None = None
+    tree_owner: ProcessTreeOwner | None = None
+    stdout: str = ""
+    stderr: str = ""
+
+
 class BridgeError(RuntimeError):
     """User-facing bridge error."""
+
+
+class _CodexJobTimeout(TimeoutError):
+    """Internal marker for a supervised local runtime timeout."""
 
 
 class LocalGateway:
@@ -73,18 +100,75 @@ class LocalGateway:
         *,
         config_path: Path | None = None,
         session_store_path: Path | None = None,
+        codex_sessions_root: Path | None = None,
     ) -> None:
         self._config = config
         self._config_path = config_path or default_config_path()
         self._session_store = CodexSessionStore(
             session_store_path or default_session_store_path(self._config_path)
         )
+        codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+        self._codex_sessions_root = codex_sessions_root or codex_home / "sessions"
+        self._jobs: dict[str, asyncio.Task[None]] = {}
+        self._job_runtimes: dict[Path, _JobRuntime] = {}
+        self._job_lock: asyncio.Lock | None = None
+        self._shutdown_requested = False
 
     @property
     def config(self) -> BridgeConfig:
         """Return runtime config."""
 
         return self._config
+
+    async def startup(self) -> None:
+        """Reconcile records that were active when a previous bridge stopped."""
+
+        self._shutdown_requested = False
+        now = self._now()
+        for record in self._session_store.list():
+            if record.status not in ACTIVE_SESSION_STATUSES:
+                continue
+            status = "interrupted"
+            error = "bridge restarted before the supervised job reached a terminal state"
+            if record.pid and process_identity_matches(
+                record.pid, record.process_executable, record.process_created_at
+            ):
+                status = "orphaned"
+                error = (
+                    "process is still alive after bridge restart, but its stdout/stderr pipes "
+                    "cannot be safely reclaimed; the bridge did not restart it"
+                )
+            self._session_store.upsert(
+                record.model_copy(
+                    update={
+                        "status": status,
+                        "updated_at": now,
+                        "completed_at": now,
+                        "error": error,
+                    }
+                )
+            )
+
+    async def shutdown(self) -> None:
+        """Stop only process trees owned by this gateway and mark them interrupted."""
+
+        self._shutdown_requested = True
+        runtimes = list(self._job_runtimes.values())
+        for runtime in runtimes:
+            if runtime.process is not None and runtime.tree_owner is not None:
+                await runtime.tree_owner.terminate(runtime.process)
+        tasks = list(self._jobs.values())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _get_job_lock(self) -> asyncio.Lock:
+        if self._job_lock is None:
+            self._job_lock = asyncio.Lock()
+        return self._job_lock
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(UTC).isoformat()
 
     async def bridge_status(self) -> JsonObject:
         """Return basic bridge status without leaking file contents."""
@@ -99,6 +183,39 @@ class LocalGateway:
             "auth_required": True,
             "codex_tasks_enabled": self._config.enable_codex_tasks,
             "tools": self._visible_tool_names(),
+            "model_selection": self._model_selection_status(),
+        }
+
+    def _model_selection_status(self) -> JsonObject:
+        models: JsonObject = {}
+        for capability in self._config.model_selection.models:
+            models[capability.model] = {
+                "allowed": True,
+                "allowed_source": "config",
+                "verified_available": "unknown",
+                "availability_source": None,
+                "reasoning_efforts": capability.reasoning_efforts,
+                "capability_source": "config",
+                "routing_hint": capability.routing_hint,
+                "routing_hint_source": "config" if capability.routing_hint else None,
+            }
+        return {
+            "supported": True,
+            "modes": ["default", "auto", "manual"],
+            "policy_valid": self._config.model_selection_config_valid,
+            "policy_error": self._config.model_selection_config_error,
+            "models": models,
+            "persistent_sessions": {
+                "start_model_override_supported": True,
+                "start_reasoning_override_supported": True,
+                "continue_model_override_supported": False,
+                "continue_reasoning_override_supported": False,
+                "continue_override_reason": (
+                    "Codex CLI accepts resume override flags, but effective switch semantics "
+                    "are not reliably verified; start a new Codex session to change model or "
+                    "reasoning effort."
+                ),
+            },
         }
 
     def _visible_tool_names(self) -> list[str]:
@@ -286,6 +403,13 @@ class LocalGateway:
         cwd: str,
         sandbox_mode: CodexSessionSandboxMode = "danger_full_access",
         wait_timeout_s: float = 600.0,
+        model_mode: ModelMode = "default",
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        execution_mode: ExecutionMode = "wait",
+        idempotency_key: str | None = None,
+        _permission_level: str | None = None,
+        _target_paths: list[str] | None = None,
     ) -> JsonObject:
         """Start a persisted local Codex session and return its bridge handle."""
 
@@ -295,6 +419,12 @@ class LocalGateway:
             )
         if not prompt.strip():
             raise BridgeError("prompt must not be empty")
+        self._validate_execution(execution_mode, idempotency_key)
+        model_selection = self._validate_model_selection(
+            model_mode=model_mode,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
         resolved_cwd = self._authorize_codex_cwd(cwd, sandbox_mode)
         output_path = self._new_output_path()
         command = [
@@ -306,8 +436,9 @@ class LocalGateway:
             "--json",
             "--output-last-message",
             str(output_path),
+            *self._codex_model_args(model_selection),
             *self._codex_permission_args(sandbox_mode),
-            prompt,
+            "-",
         ]
         return await self._finish_codex_session_run(
             command=command,
@@ -317,6 +448,11 @@ class LocalGateway:
             cwd=resolved_cwd,
             existing_record=None,
             sandbox_mode=sandbox_mode,
+            model_selection=model_selection,
+            execution_mode=execution_mode,
+            idempotency_key=idempotency_key,
+            permission_level=_permission_level,
+            target_paths=_target_paths or [],
         )
 
     async def codex_delegate(
@@ -331,10 +467,21 @@ class LocalGateway:
         bridge_session_id: str | None = None,
         sandbox_mode: CodexSessionSandboxMode | None = None,
         wait_timeout_s: float = 600.0,
+        model_mode: ModelMode = "default",
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        execution_mode: ExecutionMode = "wait",
+        idempotency_key: str | None = None,
     ) -> JsonObject:
         """Delegate one whole local task to Codex through a single MCP call."""
 
         task_text = self._delegate_task_text(task=task, prompt=prompt)
+        model_selection = self._validate_model_selection(
+            model_mode=model_mode,
+            model=model,
+            reasoning_effort=reasoning_effort,
+        )
+        self._validate_execution(execution_mode, idempotency_key)
         if permission_level not in DELEGATE_PERMISSION_LEVELS:
             raise BridgeError("permission_level must be a supported delegate permission level")
         resolved_sandbox_mode = self._resolve_delegate_sandbox_mode(
@@ -349,11 +496,18 @@ class LocalGateway:
             expected_result=expected_result,
         )
         if bridge_session_id:
+            if model_selection["model_mode"] != "default":
+                raise BridgeError(
+                    "SESSION_MODEL_OVERRIDE_UNSUPPORTED: start a new Codex session to use "
+                    "another model or reasoning effort"
+                )
             result = await self.codex_session_continue(
                 prompt=effective_prompt,
                 bridge_session_id=bridge_session_id,
                 sandbox_mode=resolved_sandbox_mode,
                 wait_timeout_s=wait_timeout_s,
+                execution_mode=execution_mode,
+                idempotency_key=idempotency_key,
             )
             result["delegation_mode"] = "continue"
         else:
@@ -362,11 +516,109 @@ class LocalGateway:
                 cwd=cwd or str(Path.home()),
                 sandbox_mode=resolved_sandbox_mode,
                 wait_timeout_s=wait_timeout_s,
+                model_mode=model_mode,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                execution_mode=execution_mode,
+                idempotency_key=idempotency_key,
+                _permission_level=permission_level,
+                _target_paths=normalized_paths,
             )
             result["delegation_mode"] = "start"
         result["permission_level"] = permission_level
         result["target_paths"] = normalized_paths
         return result
+
+    def _validate_execution(
+        self, execution_mode: str, idempotency_key: str | None
+    ) -> None:
+        if execution_mode not in {"wait", "background"}:
+            raise BridgeError("execution_mode must be wait or background")
+        if idempotency_key is not None:
+            if not idempotency_key.strip():
+                raise BridgeError("idempotency_key must not be empty")
+            if len(idempotency_key) > 200:
+                raise BridgeError("idempotency_key must not exceed 200 characters")
+
+    def _validate_model_selection(
+        self,
+        *,
+        model_mode: str,
+        model: str | None,
+        reasoning_effort: str | None,
+    ) -> JsonObject:
+        if model_mode not in {"default", "auto", "manual"}:
+            raise BridgeError(
+                "MODEL_SELECTION_VALIDATION_ERROR: model_mode must be default, auto, or manual"
+            )
+        if model_mode == "default":
+            if model is not None or reasoning_effort is not None:
+                raise BridgeError(
+                    "MODEL_SELECTION_VALIDATION_ERROR: default mode forbids model and "
+                    "reasoning_effort"
+                )
+            return self._model_selection_result(model_mode, None, None)
+        if model_mode == "auto" and (model is None or reasoning_effort is None):
+            raise BridgeError(
+                "MODEL_SELECTION_VALIDATION_ERROR: auto mode requires both model and "
+                "reasoning_effort"
+            )
+        if model_mode == "manual" and model is None:
+            raise BridgeError("MODEL_SELECTION_VALIDATION_ERROR: manual mode requires model")
+        if not self._config.model_selection_config_valid:
+            raise BridgeError(
+                "MODEL_SELECTION_POLICY_ERROR: explicit model override is disabled because "
+                "model-selection configuration is invalid"
+            )
+        if model not in self._config.model_selection.allowed_models:
+            raise BridgeError(f"MODEL_NOT_ALLOWED: requested model is not allowed: {model}")
+        capability = next(
+            item for item in self._config.model_selection.models if item.model == model
+        )
+        if reasoning_effort is not None and reasoning_effort not in capability.reasoning_efforts:
+            raise BridgeError(
+                "REASONING_EFFORT_NOT_SUPPORTED: requested reasoning effort is not allowed "
+                f"for model {model}: {reasoning_effort}"
+            )
+        return self._model_selection_result(model_mode, model, reasoning_effort)
+
+    def _model_selection_result(
+        self,
+        model_mode: str,
+        model: str | None,
+        reasoning_effort: str | None,
+    ) -> JsonObject:
+        return {
+            "model_mode": model_mode,
+            "requested": {
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+            },
+            "local_resolved": {
+                "model": None,
+                "reasoning_effort": None,
+                "source": None,
+            },
+            "provider_reported": {
+                "model": None,
+                "source": None,
+            },
+            "effective": {
+                "model": None,
+                "reasoning_effort": None,
+                "verification": "unknown",
+            },
+        }
+
+    def _codex_model_args(self, model_selection: JsonObject) -> list[str]:
+        requested = model_selection["requested"]
+        arguments: list[str] = []
+        if requested["model"] is not None:
+            arguments.extend(["--model", requested["model"]])
+        if requested["reasoning_effort"] is not None:
+            override = f"model_reasoning_effort={json.dumps(requested['reasoning_effort'])}"
+            arguments.extend(["--config", override])
+        return arguments
 
     def _delegate_task_text(self, *, task: str | None, prompt: str | None) -> str:
         raw_task = task if task is not None else prompt
@@ -444,19 +696,33 @@ class LocalGateway:
         bridge_session_id: str = "latest",
         sandbox_mode: CodexSessionSandboxMode = "danger_full_access",
         wait_timeout_s: float = 600.0,
+        model_mode: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        execution_mode: ExecutionMode = "wait",
+        idempotency_key: str | None = None,
     ) -> JsonObject:
         """Continue a persisted local Codex session."""
 
+        if model_mode not in {None, "default"} or model is not None or reasoning_effort is not None:
+            raise BridgeError(
+                "SESSION_MODEL_OVERRIDE_UNSUPPORTED: start a new Codex session to use another "
+                "model or reasoning effort"
+            )
         if not self._config.enable_codex_tasks:
             raise BridgeError(
                 "codex session tools are disabled; enable codex tasks in the bridge config"
             )
         if not prompt.strip():
             raise BridgeError("prompt must not be empty")
+        self._validate_execution(execution_mode, idempotency_key)
         try:
             record = self._session_store.resolve(bridge_session_id)
         except KeyError as exc:
             raise BridgeError(str(exc)) from exc
+        active = self._jobs.get(record.bridge_session_id)
+        if active is not None and not active.done():
+            raise BridgeError("SESSION_ALREADY_RUNNING: wait for the current job to finish")
         if not record.codex_session_id:
             raise BridgeError(f"record has no Codex session id: {record.bridge_session_id}")
         resolved_cwd = self._authorize_codex_cwd(record.cwd, sandbox_mode)
@@ -471,7 +737,7 @@ class LocalGateway:
             str(output_path),
             *self._codex_resume_permission_args(sandbox_mode),
             record.codex_session_id,
-            prompt,
+            "-",
         ]
         return await self._finish_codex_session_run(
             command=command,
@@ -481,13 +747,18 @@ class LocalGateway:
             cwd=resolved_cwd,
             existing_record=record,
             sandbox_mode=sandbox_mode,
+            model_selection=self._model_selection_result("default", None, None),
+            execution_mode=execution_mode,
+            idempotency_key=idempotency_key,
+            permission_level=record.permission_level,
+            target_paths=record.target_paths,
         )
 
     async def codex_session_list(self) -> JsonObject:
         """List Codex sessions known to the bridge."""
 
         return {
-            "sessions": [record.model_dump(mode="json") for record in self._session_store.list()]
+            "sessions": [self._session_metadata(record) for record in self._session_store.list()]
         }
 
     async def codex_session_status(self, *, bridge_session_id: str = "latest") -> JsonObject:
@@ -497,7 +768,7 @@ class LocalGateway:
             record = self._session_store.resolve(bridge_session_id)
         except KeyError as exc:
             raise BridgeError(str(exc)) from exc
-        return {"session": record.model_dump(mode="json")}
+        return {"session": self._session_metadata(record)}
 
     async def codex_task_run(
         self,
@@ -618,49 +889,251 @@ class LocalGateway:
         cwd: Path,
         existing_record: CodexSessionRecord | None,
         sandbox_mode: CodexSessionSandboxMode,
+        model_selection: JsonObject,
+        execution_mode: ExecutionMode,
+        idempotency_key: str | None,
+        permission_level: str | None,
+        target_paths: list[str],
     ) -> JsonObject:
-        returncode, stdout, stderr = await self._run_codex_command(
-            command,
-            output_path,
-            wait_timeout_s,
-            cwd,
+        fingerprint = self._request_fingerprint(
+            prompt=prompt,
+            cwd=cwd,
+            sandbox_mode=sandbox_mode,
+            model_selection=model_selection,
+            existing_record=existing_record,
         )
-        final_message = ""
-        if output_path.exists():
-            final_message = await asyncio.to_thread(
-                output_path.read_text,
-                encoding="utf-8",
-                errors="replace",
+        async with self._get_job_lock():
+            if idempotency_key is not None:
+                duplicate = self._session_store.find_idempotency_key(idempotency_key)
+                if duplicate is not None:
+                    await asyncio.to_thread(output_path.unlink, missing_ok=True)
+                    previous_fingerprint = duplicate.idempotency_fingerprints.get(
+                        idempotency_key, duplicate.request_fingerprint
+                    )
+                    if previous_fingerprint != fingerprint:
+                        raise BridgeError(
+                            "IDEMPOTENCY_KEY_CONFLICT: key was already used for another request"
+                        )
+                    return self._session_result(duplicate)
+
+            if (
+                existing_record is not None
+                and existing_record.bridge_session_id in self._jobs
+                and not self._jobs[existing_record.bridge_session_id].done()
+            ):
+                await asyncio.to_thread(output_path.unlink, missing_ok=True)
+                raise BridgeError("SESSION_ALREADY_RUNNING: wait for the current job to finish")
+
+            now = self._now()
+            bridge_session_id = (
+                existing_record.bridge_session_id if existing_record is not None else str(uuid4())
             )
-            await asyncio.to_thread(output_path.unlink, missing_ok=True)
-        now = datetime.now(UTC).isoformat()
-        codex_session_id = extract_codex_session_id(stdout)
-        if codex_session_id is None and existing_record is not None:
-            codex_session_id = existing_record.codex_session_id
-        bridge_session_id = (
-            existing_record.bridge_session_id if existing_record is not None else str(uuid4())
-        )
-        record = CodexSessionRecord(
-            bridge_session_id=bridge_session_id,
-            codex_session_id=codex_session_id,
-            cwd=str(cwd),
-            created_at=existing_record.created_at if existing_record is not None else now,
-            updated_at=now,
-            last_prompt=prompt,
-            last_final_message=final_message,
-            last_returncode=returncode,
-        )
-        self._session_store.upsert(record)
-        return {
-            "bridge_session_id": record.bridge_session_id,
-            "codex_session_id": record.codex_session_id,
-            "cwd": record.cwd,
-            "sandbox_mode": sandbox_mode,
-            "returncode": returncode,
-            "final_message": final_message,
-            "stdout_tail": stdout[-8000:],
-            "stderr_tail": stderr[-8000:],
-        }
+            idempotency_fingerprints = (
+                dict(existing_record.idempotency_fingerprints) if existing_record else {}
+            )
+            if (
+                existing_record
+                and existing_record.idempotency_key
+                and existing_record.request_fingerprint
+            ):
+                idempotency_fingerprints.setdefault(
+                    existing_record.idempotency_key, existing_record.request_fingerprint
+                )
+            if idempotency_key is not None:
+                idempotency_fingerprints[idempotency_key] = fingerprint
+            record = CodexSessionRecord(
+                bridge_session_id=bridge_session_id,
+                codex_session_id=(existing_record.codex_session_id if existing_record else None),
+                cwd=str(cwd),
+                created_at=existing_record.created_at if existing_record is not None else now,
+                updated_at=now,
+                started_at=now,
+                completed_at=None,
+                status="starting",
+                execution_mode=execution_mode,
+                sandbox_mode=sandbox_mode,
+                permission_level=permission_level,
+                target_paths=target_paths,
+                idempotency_key=idempotency_key,
+                request_fingerprint=fingerprint,
+                idempotency_fingerprints=idempotency_fingerprints,
+                last_prompt=prompt,
+                final_message="",
+                returncode=None,
+                error=None,
+                stdout_tail="",
+                stderr_tail="",
+                last_final_message="",
+                last_returncode=None,
+                model_mode=(
+                    existing_record.model_mode
+                    if existing_record is not None
+                    else model_selection["model_mode"]
+                ),
+                requested_model=(
+                    existing_record.requested_model
+                    if existing_record is not None
+                    else model_selection["requested"]["model"]
+                ),
+                requested_reasoning_effort=(
+                    existing_record.requested_reasoning_effort
+                    if existing_record is not None
+                    else model_selection["requested"]["reasoning_effort"]
+                ),
+                local_resolved_model=(
+                    existing_record.local_resolved_model if existing_record else None
+                ),
+                local_resolved_reasoning_effort=(
+                    existing_record.local_resolved_reasoning_effort if existing_record else None
+                ),
+                local_resolved_source=(
+                    existing_record.local_resolved_source if existing_record else None
+                ),
+                provider_reported_model=(
+                    existing_record.provider_reported_model if existing_record else None
+                ),
+                provider_reported_source=(
+                    existing_record.provider_reported_source if existing_record else None
+                ),
+                effective_model=(existing_record.effective_model if existing_record else None),
+                effective_reasoning_effort=(
+                    existing_record.effective_reasoning_effort if existing_record else None
+                ),
+                effective_verification=(
+                    existing_record.effective_verification if existing_record else "unknown"
+                ),
+            )
+            self._session_store.upsert(record)
+            runtime = _JobRuntime(
+                bridge_session_id=bridge_session_id,
+                command=command,
+                output_path=output_path,
+            )
+            self._job_runtimes[output_path] = runtime
+            task = asyncio.create_task(
+                self._execute_codex_session_job(
+                    runtime=runtime,
+                    wait_timeout_s=wait_timeout_s,
+                    prompt=prompt,
+                    cwd=cwd,
+                ),
+                name=f"codex-bridge-job-{bridge_session_id}",
+            )
+            self._jobs[bridge_session_id] = task
+            task.add_done_callback(
+                lambda completed, session_id=bridge_session_id: self._job_done(
+                    session_id, completed
+                )
+            )
+
+        if execution_mode == "background":
+            await runtime.spawned.wait()
+            return self._session_result(self._session_store.resolve(bridge_session_id))
+
+        await asyncio.shield(task)
+        completed = self._session_store.resolve(bridge_session_id)
+        if completed.status == "timed_out":
+            raise BridgeError(completed.error or "codex session timed out")
+        if completed.status == "failed" and completed.returncode is None:
+            raise BridgeError(completed.error or "codex session failed before starting")
+        return self._session_result(completed)
+
+    def _job_done(self, bridge_session_id: str, task: asyncio.Task[None]) -> None:
+        current = self._jobs.get(bridge_session_id)
+        if current is task:
+            self._jobs.pop(bridge_session_id, None)
+        with suppress(asyncio.CancelledError, Exception):
+            task.exception()
+
+    async def _execute_codex_session_job(
+        self,
+        *,
+        runtime: _JobRuntime,
+        wait_timeout_s: float,
+        prompt: str,
+        cwd: Path,
+    ) -> None:
+        returncode: int | None = None
+        status = "failed"
+        error: str | None = None
+        try:
+            returncode, stdout, stderr = await self._run_codex_command(
+                runtime.command,
+                runtime.output_path,
+                wait_timeout_s,
+                cwd,
+                prompt,
+            )
+            runtime.stdout = stdout
+            runtime.stderr = stderr
+            codex_session_id = extract_codex_session_id(stdout)
+            updates: JsonObject = {
+                "stdout_tail": stdout[-8000:],
+                "stderr_tail": stderr[-8000:],
+            }
+            if codex_session_id:
+                updates["codex_session_id"] = codex_session_id
+            self._update_session(runtime.bridge_session_id, **updates)
+            if self._shutdown_requested:
+                status = "interrupted"
+                error = "bridge shutdown interrupted the supervised Codex job"
+            else:
+                status = "completed" if returncode == 0 else "failed"
+            if returncode != 0 and error is None:
+                error = f"Codex exited with return code {returncode}"
+        except _CodexJobTimeout:
+            status = "timed_out"
+            error = f"codex session timed out after {wait_timeout_s} seconds"
+        except asyncio.CancelledError:
+            status = "interrupted" if self._shutdown_requested else "cancelled"
+            error = "bridge shutdown interrupted the supervised Codex job"
+            if runtime.process is not None and runtime.tree_owner is not None:
+                await runtime.tree_owner.terminate(runtime.process)
+        except Exception as exc:
+            status = "failed"
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            runtime.spawned.set()
+            final_message = ""
+            if runtime.output_path.exists():
+                final_message = await asyncio.to_thread(
+                    runtime.output_path.read_text,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            await asyncio.to_thread(runtime.output_path.unlink, missing_ok=True)
+            record = self._session_store.resolve(runtime.bridge_session_id)
+            codex_session_id = record.codex_session_id or extract_codex_session_id(runtime.stdout)
+            provenance = self._local_rollout_provenance(codex_session_id)
+            now = self._now()
+            terminal_updates: JsonObject = {
+                "status": status,
+                "updated_at": now,
+                "completed_at": now,
+                "codex_session_id": codex_session_id,
+                "returncode": returncode,
+                "last_returncode": returncode,
+                "final_message": final_message,
+                "last_final_message": final_message,
+                "error": error,
+                "stdout_tail": runtime.stdout[-8000:],
+                "stderr_tail": runtime.stderr[-8000:],
+            }
+            if any(value is not None for value in provenance):
+                terminal_updates.update(
+                    {
+                        "local_resolved_model": provenance[0],
+                        "local_resolved_reasoning_effort": provenance[1],
+                        "local_resolved_source": "codex_turn_context",
+                    }
+                )
+            self._update_session(
+                runtime.bridge_session_id,
+                **terminal_updates,
+            )
+            if runtime.tree_owner is not None:
+                runtime.tree_owner.close()
+            self._job_runtimes.pop(runtime.output_path, None)
 
     async def _run_codex_command(
         self,
@@ -668,28 +1141,179 @@ class LocalGateway:
         output_path: Path,
         wait_timeout_s: float,
         cwd: Path,
+        prompt: str,
     ) -> tuple[int, str, str]:
+        runtime = self._job_runtimes[output_path]
+        tree_owner = ProcessTreeOwner()
+        runtime.tree_owner = tree_owner
         process = await asyncio.create_subprocess_exec(
             *command,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(cwd),
+            **tree_owner.subprocess_kwargs(),
+        )
+        runtime.process = process
+        try:
+            identity = tree_owner.attach(process.pid)
+        except Exception:
+            process.kill()
+            await process.wait()
+            raise
+        self._update_session(
+            runtime.bridge_session_id,
+            status="running",
+            updated_at=self._now(),
+            pid=process.pid,
+            process_executable=identity.executable or command[0],
+            process_created_at=identity.created_at,
+        )
+        runtime.spawned.set()
+
+        if process.stdin is None or process.stdout is None or process.stderr is None:
+            raise RuntimeError("Codex subprocess pipes were not created")
+        process.stdin.write(prompt.encode("utf-8"))
+        await process.stdin.drain()
+        process.stdin.close()
+        if hasattr(process.stdin, "wait_closed"):
+            await process.stdin.wait_closed()
+
+        stdout_reader = asyncio.create_task(
+            self._drain_codex_stream(runtime, process.stdout, stream_name="stdout")
+        )
+        stderr_reader = asyncio.create_task(
+            self._drain_codex_stream(runtime, process.stderr, stream_name="stderr")
         )
         try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                process.communicate(),
-                timeout=wait_timeout_s,
-            )
+            await asyncio.wait_for(process.wait(), timeout=wait_timeout_s)
         except TimeoutError as exc:
-            process.kill()
-            await process.communicate()
-            await asyncio.to_thread(output_path.unlink, missing_ok=True)
-            raise BridgeError(f"codex session timed out after {wait_timeout_s} seconds") from exc
+            await tree_owner.terminate(process)
+            await asyncio.gather(stdout_reader, stderr_reader, return_exceptions=True)
+            raise _CodexJobTimeout from exc
+        await asyncio.gather(stdout_reader, stderr_reader)
         return (
-            process.returncode or 0,
-            stdout_bytes.decode("utf-8", errors="replace"),
-            stderr_bytes.decode("utf-8", errors="replace"),
+            process.returncode if process.returncode is not None else -1,
+            runtime.stdout,
+            runtime.stderr,
         )
+
+    async def _drain_codex_stream(
+        self,
+        runtime: _JobRuntime,
+        stream: asyncio.StreamReader,
+        *,
+        stream_name: str,
+    ) -> None:
+        while True:
+            chunk = await stream.readline()
+            if not chunk:
+                return
+            text = chunk.decode("utf-8", errors="replace")
+            if stream_name == "stdout":
+                runtime.stdout = (runtime.stdout + text)[-65536:]
+                thread_id = extract_thread_started_id(text)
+                updates: JsonObject = {"stdout_tail": runtime.stdout[-8000:]}
+                if thread_id:
+                    updates["codex_session_id"] = thread_id
+                self._update_session(runtime.bridge_session_id, **updates)
+            else:
+                runtime.stderr = (runtime.stderr + text)[-65536:]
+                self._update_session(
+                    runtime.bridge_session_id, stderr_tail=runtime.stderr[-8000:]
+                )
+
+    def _update_session(self, bridge_session_id: str, **updates: Any) -> CodexSessionRecord:
+        record = self._session_store.resolve(bridge_session_id)
+        if "updated_at" not in updates:
+            updates["updated_at"] = self._now()
+        updated = record.model_copy(update=updates)
+        self._session_store.upsert(updated)
+        return updated
+
+    def _local_rollout_provenance(
+        self, codex_session_id: str | None
+    ) -> tuple[str | None, str | None]:
+        if not codex_session_id or not self._codex_sessions_root.exists():
+            return None, None
+        candidates = sorted(
+            self._codex_sessions_root.rglob(f"*{codex_session_id}*.jsonl"),
+            key=lambda path: path.stat().st_mtime_ns,
+            reverse=True,
+        )
+        if not candidates:
+            return None, None
+        return read_turn_context_provenance(candidates[0])
+
+    def _request_fingerprint(
+        self,
+        *,
+        prompt: str,
+        cwd: Path,
+        sandbox_mode: str,
+        model_selection: JsonObject,
+        existing_record: CodexSessionRecord | None,
+    ) -> str:
+        payload = {
+            "prompt": prompt,
+            "cwd": str(cwd),
+            "sandbox_mode": sandbox_mode,
+            "model_mode": model_selection["model_mode"],
+            "requested": model_selection["requested"],
+            "resume": existing_record.codex_session_id if existing_record else None,
+        }
+        return hashlib.sha256(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+    def _session_result(self, record: CodexSessionRecord) -> JsonObject:
+        return {
+            "bridge_session_id": record.bridge_session_id,
+            "codex_session_id": record.codex_session_id,
+            "cwd": record.cwd,
+            "sandbox_mode": record.sandbox_mode,
+            "execution_mode": record.execution_mode,
+            "status": record.status,
+            "started_at": record.started_at,
+            "updated_at": record.updated_at,
+            "completed_at": record.completed_at,
+            "pid": record.pid,
+            "returncode": record.returncode,
+            "final_message": record.final_message,
+            "error": record.error,
+            "stdout_tail": record.stdout_tail,
+            "stderr_tail": record.stderr_tail,
+            "model_selection": self._model_provenance(record),
+        }
+
+    def _session_metadata(self, record: CodexSessionRecord) -> JsonObject:
+        metadata = record.model_dump(mode="json")
+        metadata["model_selection"] = self._model_provenance(record)
+        return metadata
+
+    @staticmethod
+    def _model_provenance(record: CodexSessionRecord) -> JsonObject:
+        return {
+            "model_mode": record.model_mode,
+            "requested": {
+                "model": record.requested_model,
+                "reasoning_effort": record.requested_reasoning_effort,
+            },
+            "local_resolved": {
+                "model": record.local_resolved_model,
+                "reasoning_effort": record.local_resolved_reasoning_effort,
+                "source": record.local_resolved_source,
+            },
+            "provider_reported": {
+                "model": record.provider_reported_model,
+                "source": record.provider_reported_source,
+            },
+            "effective": {
+                "model": record.effective_model,
+                "reasoning_effort": record.effective_reasoning_effort,
+                "verification": record.effective_verification,
+            },
+        }
 
     def _readable_roots(self) -> list[Path]:
         return [grant.resolved_path for grant in self._config.grants if grant.read]

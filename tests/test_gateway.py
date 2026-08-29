@@ -96,7 +96,7 @@ async def test_runtime_mode_and_grant_tools_persist_to_config(tmp_path: Path) ->
 async def test_grant_path_defaults_to_read_only(tmp_path: Path) -> None:
     grant_path = tmp_path / "project"
     grant_path.mkdir()
-    gateway = LocalGateway(BridgeConfig())
+    gateway = LocalGateway(BridgeConfig(), config_path=tmp_path / "config.toml")
 
     result = await gateway.grant_path(path=str(grant_path))
 
@@ -135,6 +135,7 @@ async def test_codex_session_start_records_persistent_session(
 ) -> None:
     gateway = LocalGateway(
         BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
+        config_path=tmp_path / "config.toml",
         session_store_path=tmp_path / "sessions.json",
     )
     commands: list[list[str]] = []
@@ -144,6 +145,7 @@ async def test_codex_session_start_records_persistent_session(
         output_path: Path,
         wait_timeout_s: float,
         cwd: Path,
+        prompt: str,
     ) -> tuple[int, str, str]:
         commands.append(command)
         output_path.write_text("done", encoding="utf-8")
@@ -182,6 +184,7 @@ async def test_codex_session_continue_resumes_latest_session(
         output_path: Path,
         wait_timeout_s: float,
         cwd: Path,
+        prompt: str,
     ) -> tuple[int, str, str]:
         commands.append(command)
         output_path.write_text(f"message {len(commands)}", encoding="utf-8")
@@ -221,6 +224,7 @@ async def test_codex_session_continue_omits_sandbox_for_resume_read_only(
         output_path: Path,
         wait_timeout_s: float,
         cwd: Path,
+        prompt: str,
     ) -> tuple[int, str, str]:
         commands.append(command)
         output_path.write_text("ok", encoding="utf-8")
@@ -262,6 +266,7 @@ async def test_codex_session_continue_runs_resume_in_recorded_cwd(
         output_path: Path,
         wait_timeout_s: float,
         cwd: Path,
+        prompt: str,
     ) -> tuple[int, str, str]:
         cwd_values.append(cwd)
         output_path.write_text("ok", encoding="utf-8")
@@ -293,6 +298,7 @@ async def test_codex_session_continue_rechecks_current_permissions(
     project.mkdir()
     gateway = LocalGateway(
         BridgeConfig(trust_mode="full_delegate", enable_codex_tasks=True),
+        config_path=tmp_path / "config.toml",
         session_store_path=tmp_path / "sessions.json",
     )
 
@@ -301,6 +307,7 @@ async def test_codex_session_continue_rechecks_current_permissions(
         output_path: Path,
         wait_timeout_s: float,
         cwd: Path,
+        prompt: str,
     ) -> tuple[int, str, str]:
         output_path.write_text("ok", encoding="utf-8")
         return (
@@ -328,14 +335,17 @@ async def test_codex_delegate_starts_one_local_codex_session(
         session_store_path=tmp_path / "sessions.json",
     )
     commands: list[list[str]] = []
+    prompts: list[str] = []
 
     async def fake_run_codex_command(
         command: list[str],
         output_path: Path,
         wait_timeout_s: float,
         cwd: Path,
+        prompt: str,
     ) -> tuple[int, str, str]:
         commands.append(command)
+        prompts.append(prompt)
         output_path.write_text("delegated", encoding="utf-8")
         return (
             0,
@@ -362,7 +372,8 @@ async def test_codex_delegate_starts_one_local_codex_session(
     assert commands[0][1] == "exec"
     assert "--skip-git-repo-check" in commands[0]
     assert "--dangerously-bypass-approvals-and-sandbox" in commands[0]
-    delegated_prompt = commands[0][-1]
+    assert commands[0][-1] == "-"
+    delegated_prompt = prompts[0]
     assert "Permission level: gui_control" in delegated_prompt
     assert "Task:\nopen TextEdit and type hello" in delegated_prompt
     assert "Expected result:\nTextEdit contains hello." in delegated_prompt
@@ -378,14 +389,17 @@ async def test_codex_delegate_accepts_legacy_prompt(
         session_store_path=tmp_path / "sessions.json",
     )
     commands: list[list[str]] = []
+    prompts: list[str] = []
 
     async def fake_run_codex_command(
         command: list[str],
         output_path: Path,
         wait_timeout_s: float,
         cwd: Path,
+        prompt: str,
     ) -> tuple[int, str, str]:
         commands.append(command)
+        prompts.append(prompt)
         output_path.write_text("delegated", encoding="utf-8")
         return (
             0,
@@ -401,7 +415,8 @@ async def test_codex_delegate_accepts_legacy_prompt(
     assert result["final_message"] == "delegated"
     assert result["permission_level"] == "full_local"
     assert result["sandbox_mode"] == "danger_full_access"
-    assert "Task:\nlegacy prompt" in commands[0][-1]
+    assert commands[0][-1] == "-"
+    assert "Task:\nlegacy prompt" in prompts[0]
 
 
 @pytest.mark.asyncio
@@ -420,6 +435,7 @@ async def test_codex_delegate_defaults_sandbox_from_permission_level(
         output_path: Path,
         wait_timeout_s: float,
         cwd: Path,
+        prompt: str,
     ) -> tuple[int, str, str]:
         commands.append(command)
         output_path.write_text("delegated", encoding="utf-8")
@@ -492,6 +508,7 @@ async def test_codex_delegate_continues_existing_session(
         output_path: Path,
         wait_timeout_s: float,
         cwd: Path,
+        prompt: str,
     ) -> tuple[int, str, str]:
         commands.append(command)
         output_path.write_text(f"delegated {len(commands)}", encoding="utf-8")
