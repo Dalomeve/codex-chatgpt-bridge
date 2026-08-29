@@ -30,7 +30,13 @@ def main() -> None:
     action.add_argument("--arguments", default="{}", help="JSON object with action arguments")
     args = parser.parse_args()
 
-    tunnel = TunnelManager(args.tunnel_alias, binary=args.tunnel_client_bin)
+    runtime_key_path = args.config.resolve(strict=False).parent / "tunnel-runtime.key"
+    runtime_key_reference = f"file:{runtime_key_path}" if runtime_key_path.is_file() else None
+    tunnel = TunnelManager(
+        args.tunnel_alias,
+        binary=args.tunnel_client_bin,
+        runtime_api_key=runtime_key_reference,
+    )
     agent = ManagerAgent(BridgeManager(args.config, tunnel_alias=args.tunnel_alias, tunnel=tunnel))
     if args.command == "ask":
         response = agent.handle(args.request)

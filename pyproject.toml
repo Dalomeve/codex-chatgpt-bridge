@@ -42,6 +42,7 @@ dev = [
 [project.scripts]
 codex-chatgpt-bridge = "codex_chatgpt_bridge.cli:main"
 codex-chatgpt-bridge-manager = "codex_chatgpt_bridge.manager.cli:main"
+codex-chatgpt-bridge-manager-mcp = "codex_chatgpt_bridge.manager.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/codex_chatgpt_bridge"]

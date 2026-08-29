@@ -231,6 +231,8 @@ tunnel-client run --profile codex-chatgpt-bridge
 codex-chatgpt-bridge-manager ask "检查 Bridge"
 ```
 
+同一文档也包含会话式 `bridge-manager` Agent 与 Manager MCP 的安装方式。当前实测的 Windows + Codex Desktop build 中，custom Agent 即使设置 `sandbox_mode = "danger-full-access"` 仍以 `CodexSandboxOffline` 身份执行，因此 Bridge/Tunnel 全关后的 cold bootstrap 应使用已验证的普通 Codex 会话直接启动路径；详情见文档中的“当前 Windows + Codex Desktop build 的实测限制”。
+
 ## Configuration
 
 ### 程序默认值与当前本机部署

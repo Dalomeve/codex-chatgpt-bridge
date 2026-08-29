@@ -14,6 +14,8 @@ from codex_chatgpt_bridge.manager.processes import (
 )
 from codex_chatgpt_bridge.manager.tunnel import TunnelError, TunnelManager
 
+RUNTIME_KEY_REFERENCE = "file:C:\\Users\\operator\\bridge\\tunnel-runtime.key"
+
 
 class FakeProcessBackend:
     def __init__(self, listeners: list[ProcessInfo]) -> None:
@@ -122,10 +124,22 @@ def _completed(payload: dict[str, object], returncode: int = 0) -> subprocess.Co
     )
 
 
+def _stopped_tunnel_payload() -> dict[str, object]:
+    return {
+        "profile_path": "configured",
+        "tunnel_id": "tunnel_localtest123",
+        "process_running": False,
+        "process": {
+            "target_kind": "server_url",
+            "target_value": "http://127.0.0.1:8766/mcp/local-test-endpoint",
+        },
+    }
+
+
 def test_tunnel_start_operates_only_validated_alias_and_verifies_health() -> None:
     runner = TunnelRunner(
         [
-            _completed({"profile_path": "configured", "process_running": False}),
+            _completed(_stopped_tunnel_payload()),
             _completed({"started": True}),
             _completed(
                 {
@@ -140,6 +154,7 @@ def test_tunnel_start_operates_only_validated_alias_and_verifies_health() -> Non
     manager = TunnelManager(
         "codex-chatgpt-bridge",
         binary="tunnel-client.exe",
+        runtime_api_key=RUNTIME_KEY_REFERENCE,
         runner=runner,
         identity_provider=lambda: "MACHINE\\user",
     )
@@ -153,6 +168,12 @@ def test_tunnel_start_operates_only_validated_alias_and_verifies_health() -> Non
         "connect",
         "--alias",
         "codex-chatgpt-bridge",
+        "--tunnel-id",
+        "tunnel_localtest123",
+        "--mcp-server-url",
+        "http://127.0.0.1:8766/mcp/local-test-endpoint",
+        "--runtime-api-key",
+        RUNTIME_KEY_REFERENCE,
         "--json",
     ]
     assert all("create" not in command and "rm" not in command for command in runner.commands)
@@ -195,7 +216,7 @@ def test_invalid_tunnel_alias_blocks_command_injection() -> None:
 def test_tunnel_start_failure_is_redacted() -> None:
     runner = TunnelRunner(
         [
-            _completed({"profile_path": "configured", "process_running": False}),
+            _completed(_stopped_tunnel_payload()),
             subprocess.CompletedProcess(
                 args=[],
                 returncode=1,
@@ -207,6 +228,7 @@ def test_tunnel_start_failure_is_redacted() -> None:
     manager = TunnelManager(
         "bridge",
         binary="tunnel-client.exe",
+        runtime_api_key=RUNTIME_KEY_REFERENCE,
         runner=runner,
         identity_provider=lambda: "MACHINE\\user",
     )
@@ -219,7 +241,7 @@ def test_tunnel_start_failure_is_redacted() -> None:
 def test_tunnel_error_redacts_key_value_credentials() -> None:
     runner = TunnelRunner(
         [
-            _completed({"profile_path": "configured", "process_running": False}),
+            _completed(_stopped_tunnel_payload()),
             subprocess.CompletedProcess(
                 args=[], returncode=1, stdout="", stderr="runtime_api_key=verysecretvalue"
             ),
@@ -228,6 +250,7 @@ def test_tunnel_error_redacts_key_value_credentials() -> None:
     manager = TunnelManager(
         "bridge",
         binary="tunnel-client.exe",
+        runtime_api_key=RUNTIME_KEY_REFERENCE,
         runner=runner,
         identity_provider=lambda: "MACHINE\\user",
     )
@@ -237,15 +260,89 @@ def test_tunnel_error_redacts_key_value_credentials() -> None:
     assert "verysecretvalue" not in str(error.value)
 
 
-def test_tunnel_start_is_blocked_under_sandbox_identity() -> None:
-    runner = TunnelRunner([_completed({"profile_path": "configured", "process_running": False})])
+def test_tunnel_structured_failure_returns_only_safe_error_field() -> None:
+    runner = TunnelRunner(
+        [
+            _completed(_stopped_tunnel_payload()),
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=1,
+                stdout=json.dumps(
+                    {
+                        "command": "tunnel-client run --secret should-not-escape",
+                        "error": "runtime failed without credential details",
+                    }
+                ),
+                stderr="",
+            ),
+        ]
+    )
     manager = TunnelManager(
         "bridge",
         binary="tunnel-client.exe",
+        runtime_api_key=RUNTIME_KEY_REFERENCE,
+        runner=runner,
+        identity_provider=lambda: "MACHINE\\user",
+    )
+
+    with pytest.raises(TunnelError, match="runtime failed without credential details") as error:
+        manager.start()
+    assert "should-not-escape" not in str(error.value)
+
+
+def test_tunnel_start_is_blocked_under_sandbox_identity() -> None:
+    runner = TunnelRunner([_completed(_stopped_tunnel_payload())])
+    manager = TunnelManager(
+        "bridge",
+        binary="tunnel-client.exe",
+        runtime_api_key=RUNTIME_KEY_REFERENCE,
         runner=runner,
         identity_provider=lambda: "MACHINE\\CodexSandboxOffline",
     )
 
     with pytest.raises(TunnelError, match="CodexSandboxOffline"):
+        manager.start()
+    assert len(runner.commands) == 1
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://remote.example.com/mcp/not-local",
+        "file:///C:/bridge/config.toml",
+        "http://127.0.0.1:8766/not-mcp",
+        "http://user:pass@127.0.0.1:8766/mcp/secret",
+    ],
+)
+def test_tunnel_start_rejects_non_loopback_or_unsafe_existing_target(target: str) -> None:
+    payload = _stopped_tunnel_payload()
+    payload["process"] = {"target_kind": "server_url", "target_value": target}
+    runner = TunnelRunner([_completed(payload)])
+    manager = TunnelManager(
+        "bridge",
+        binary="tunnel-client.exe",
+        runtime_api_key=RUNTIME_KEY_REFERENCE,
+        runner=runner,
+        identity_provider=lambda: "MACHINE\\user",
+    )
+
+    with pytest.raises(TunnelError, match="no reusable local MCP server URL"):
+        manager.start()
+    assert len(runner.commands) == 1
+
+
+def test_tunnel_start_rejects_missing_or_invalid_existing_tunnel_id() -> None:
+    payload = _stopped_tunnel_payload()
+    payload["tunnel_id"] = "invalid; Remove-Item C:\\"
+    runner = TunnelRunner([_completed(payload)])
+    manager = TunnelManager(
+        "bridge",
+        binary="tunnel-client.exe",
+        runtime_api_key=RUNTIME_KEY_REFERENCE,
+        runner=runner,
+        identity_provider=lambda: "MACHINE\\user",
+    )
+
+    with pytest.raises(TunnelError, match="no reusable tunnel id"):
         manager.start()
     assert len(runner.commands) == 1
